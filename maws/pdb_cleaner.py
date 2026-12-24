@@ -38,6 +38,8 @@ import numpy as np
 import pandas as pd
 from numpy import char as _npchar
 
+_LOG = logging.getLogger(__name__)
+
 # --------------------------- Constants & Helpers ---------------------------
 
 PDB_ITEMS: list[str] = [
@@ -423,7 +425,7 @@ def save_cleaned_pdb(outputf: str, pdb_df: pd.DataFrame) -> None:
       79-80 charge
     """
     last_res_row = None
-    had_ter = False
+    chain_open = False
 
     with open(outputf, "w") as fw:
         for tup in pdb_df.itertuples(index=False):
@@ -449,7 +451,7 @@ def save_cleaned_pdb(outputf: str, pdb_df: pd.DataFrame) -> None:
 
             if rec == "TER":
                 fw.write(_format_ter_line(row))
-                had_ter = True
+                chain_open = False
                 continue
 
             if rec not in ("ATOM", "HETATM"):
@@ -457,6 +459,7 @@ def save_cleaned_pdb(outputf: str, pdb_df: pd.DataFrame) -> None:
                 continue
 
             last_res_row = row
+            chain_open = True
 
             rec_f = f"{rec:<6s}"
             serial_f = f"{str(row['AtomSeq'] or ''):>5s}"
@@ -499,7 +502,10 @@ def save_cleaned_pdb(outputf: str, pdb_df: pd.DataFrame) -> None:
             )
             fw.write(line)
 
-        if not had_ter and last_res_row is not None:
+        # Atoms after the file's last TER are a chain of their own, so the
+        # question is whether a TER closed the chain being written, not
+        # whether the file held one anywhere.
+        if chain_open and last_res_row is not None:
             fw.write(_format_ter_line(last_res_row))
 
         fw.write("END\n")
@@ -520,9 +526,11 @@ def _select_chains(pdb_df: pd.DataFrame, keep: str) -> pd.DataFrame:
         return pdb_df
 
     if keep == "ONE":
-        counts = pdb_df[
-            pdb_df["Records"].isin(["ATOM", "HETATM"])
-        ].ChainID.value_counts()
+        # The longest polymer chain. Solvent and ligands are HETATM and can
+        # outnumber it, which would keep the waters and throw the protein away.
+        counts = pdb_df[pdb_df["Records"] == "ATOM"].ChainID.value_counts()
+        if counts.empty:
+            counts = pdb_df[pdb_df["Records"] == "HETATM"].ChainID.value_counts()
         if counts.empty:
             return pdb_df
         top_chain = counts.index[0]
@@ -537,7 +545,12 @@ def _select_chains(pdb_df: pd.DataFrame, keep: str) -> pd.DataFrame:
 def _resolve_altloc(pdb_df: pd.DataFrame) -> pd.DataFrame:
     """
     Collapse alternative locations to a single record per
-    (Seq_Num, ChainID, AtomTyp).
+    (Records, Seq_Num, ChainID, AtomTyp).
+
+    `Records` is part of the key because a water or ligand can carry the same
+    chain and residue number as a polymer residue. Alternative locations of
+    one atom always share a record type, so keying on it costs nothing and
+    stops a HETATM from displacing a backbone atom.
     """
     if "Alt_Loc" not in pdb_df.columns or pdb_df.Alt_Loc.fillna(" ").nunique() <= 1:
         return pdb_df
@@ -546,16 +559,67 @@ def _resolve_altloc(pdb_df: pd.DataFrame) -> pd.DataFrame:
     alt = pdb_df["Alt_Loc"].astype(str).fillna(" ")
     rk = alt.map(_rk_altloc)
 
-    df = pdb_df.assign(__occ=occ, __rk=rk)
-    df = (
-        df.sort_values(
-            ["Seq_Num", "ChainID", "AtomTyp", "__occ", "__rk"],
-            ascending=[True, True, True, False, True],
+    keep = (
+        pdb_df.assign(__occ=occ, __rk=rk)
+        .sort_values(
+            ["Records", "Seq_Num", "ChainID", "AtomTyp", "__occ", "__rk"],
+            ascending=[True, True, True, True, False, True],
         )
-        .drop_duplicates(subset=["Seq_Num", "ChainID", "AtomTyp"], keep="first")
-        .drop(columns=["__occ", "__rk"])
+        .drop_duplicates(
+            subset=["Records", "Seq_Num", "ChainID", "AtomTyp"], keep="first"
+        )
+        .index
     )
-    return df
+    # The sort only decides which altLoc wins. tleap builds connectivity from
+    # the order of the file, so the rows it keeps go back in the order they
+    # were read, not in the sorted order.
+    return pdb_df[pdb_df.index.isin(keep)]
+
+
+def _check_cleaned(before: pd.DataFrame, after: pd.DataFrame, name: str) -> None:
+    """
+    Check that cleaning left a structure worth giving to tleap.
+
+    `tleap loadpdb` reports none of this: it builds whatever the file holds.
+    So an empty result is an error here, and a large loss of atoms or of a
+    TER record is said out loud rather than passed on in silence.
+    """
+    atom_records = ["ATOM", "HETATM"]
+    started = int(before["Records"].isin(atom_records).sum())
+    kept = int(after["Records"].isin(atom_records).sum())
+
+    if started == 0:
+        raise ValueError(
+            f"{name}: there are no atoms left to clean, so the cleaned file "
+            "would reach tleap empty. The file holds no ATOM or HETATM "
+            "record, or `drop_hetatm` or `remove_h` removed every one."
+        )
+    if kept == 0:
+        raise ValueError(
+            f"{name}: cleaning removed all {started} atoms, so the cleaned "
+            "file would reach tleap empty."
+        )
+
+    lost = started - kept
+    if lost * 10 > started:
+        _LOG.warning(
+            "%s: cleaning removed %d of %d atoms (%.0f%%).",
+            name,
+            lost,
+            started,
+            100.0 * lost / started,
+        )
+
+    ter_lost = int((before["Records"] == "TER").sum()) - int(
+        (after["Records"] == "TER").sum()
+    )
+    if ter_lost > 0:
+        _LOG.warning(
+            "%s: cleaning removed %d TER record(s). tleap reads chain breaks "
+            "from them, so chains may be bonded together.",
+            name,
+            ter_lost,
+        )
 
 
 def _clean_one_file(
@@ -579,7 +643,14 @@ def _clean_one_file(
     input_path = os.path.abspath(input_path)
     path, fname = os.path.dirname(input_path), os.path.basename(input_path)
 
-    _method, pdb_df, _ligand = pdb_reader(input_path)
+    _method, pdb_df, trailing = pdb_reader(input_path)
+
+    # pdb_reader splits off whatever follows the last TER. Those records are
+    # part of the structure as well: bound ligands, metals and waters, and
+    # every atom of a last chain whose TER is missing. Clean them with the
+    # rest and let drop_hetatm decide, instead of dropping them unasked.
+    if not trailing.empty:
+        pdb_df = pd.concat([pdb_df, trailing])
 
     # Chain policy
     pdb_df = _select_chains(pdb_df, keep)
@@ -589,6 +660,10 @@ def _clean_one_file(
         pdb_df = pdb_df[pdb_df["Records"] != "HETATM"]
     if remove_h:
         pdb_df = pdb_df[pdb_df["Element"].astype(str).str.upper() != "H"]
+
+    # What the caller asked to keep. Everything removed from here on goes
+    # without being asked for, so that is what _check_cleaned measures.
+    requested = pdb_df
 
     # Remove insertion codes (keep only blank)
     if pdb_df.InsCode.fillna(" ").nunique() > 1:
@@ -603,6 +678,8 @@ def _clean_one_file(
         bad = set(ns[1].tolist())
         mask = ~pdb_df.ResName.astype(str).str.upper().isin(bad)
         pdb_df = pdb_df[mask]
+
+    _check_cleaned(requested, pdb_df, fname)
 
     # Output
     stem, _ = os.path.splitext(fname)
@@ -651,5 +728,10 @@ def resolve_pdb_path(
         return new_path, original
     except Exception as e:
         if logger is not None:
-            logger.warning("PDB cleaning failed; using original file. Reason: %s", e)
+            logger.error(
+                "PDB cleaning failed, so the run continues on the UNCLEANED "
+                "file %s, which is what tleap will read. Reason: %s",
+                pdb_path,
+                e,
+            )
         return pdb_path, original
